@@ -1,0 +1,362 @@
+<!doctype html><meta charset=utf-8><title>Bug Study</title><style>@page{size:A4;margin:18mm 17mm}*{font-variant-ligatures:none;font-feature-settings:'liga' 0,'calt' 0}body{font-family:'DejaVu Serif',Georgia,serif;font-size:10pt;line-height:1.38;margin:0;color:#111}
+h1{font-size:19pt;margin:0 0 4pt}h2{font-size:13pt;margin:16pt 0 4pt;border-bottom:1px solid #999;page-break-after:avoid}
+h3{font-size:10.5pt;margin:9pt 0 2pt;page-break-after:avoid;font-family:'DejaVu Sans',sans-serif}
+code{font-family:'DejaVu Sans Mono',monospace;font-size:8.2pt}pre{background:#f3f3f3;padding:5pt 7pt;font-size:8pt;line-height:1.25;overflow:hidden;page-break-inside:avoid;border:1px solid #ddd}
+pre code{font-size:7.6pt}table{border-collapse:collapse;width:100%;font-size:8.6pt;margin:6pt 0;page-break-inside:avoid}
+td,th{border:1px solid #aaa;padding:2.5pt 4pt;vertical-align:top;text-align:left}th{background:#e8e8e8}p{margin:3pt 0;text-align:justify}ul{margin:3pt 0 3pt 14pt;padding:0}</style><h1>Bug Study: What Goes Wrong in SystemVerilog</h1>
+<p>Exploratory Anvil Project, Part 2. Five documented bugs, their mechanisms, the classes they belong to, and how far Anvil's type system reaches. All sources accessed 2026-11-11. Every reproducer in this report was compiled and run (<code>run_all.sh</code>); none of them is verbatim upstream RTL. Second instances for each class were checked against their sources (Sections 1 to 5), and a silicon erratum is added as a supplementary case (Section 6).</p>
+<h2>0. Summary</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Design (domain)</th>
+<th>Source (primary)</th>
+<th>Fault class</th>
+<th>Reproduced</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>axis_xgmii_tx_32</code>, 10G Ethernet MAC TX</td>
+<td>verilog-ethernet commit <code>f400372b1c</code></td>
+<td>Orphaned next-state register</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>axis_ram_switch</code>, Ethernet stream switch</td>
+<td>verilog-ethernet commit <code>c6ecd770e7</code></td>
+<td>Multiple drivers from a degenerate parameter</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>3</td>
+<td>AES control FSM, crypto</td>
+<td>OpenTitan issue #11431, fix <code>aa5a0d91a1</code></td>
+<td>Control signal skewed against its FSM region</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>4</td>
+<td>KMAC Keccak round, crypto</td>
+<td>OpenTitan issue #12996, fix <code>e567bb31ec</code></td>
+<td>Advance or consume without valid</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>prim_sha2_pad</code> in HMAC, crypto</td>
+<td>OpenTitan issue #23936, fix <code>78c26fbfc3</code></td>
+<td>Unguarded FSM escape transition</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>S</td>
+<td>STM32F76x/F77x Ethernet MAC (supplementary)</td>
+<td>Errata ES0334 Rev 6, section 2.16.3</td>
+<td>Control signal skewed against its FSM region</td>
+<td>model of documented behaviour</td>
+</tr>
+</tbody>
+</table>
+<p>How the sourcing rules are met. All five come from issue trackers or git history (rule: at least 3). All five have a compiled and run reproducer with a buggy and a fixed version (rule: at least 2). Bugs 1, 3, 4 and 5 are in an Ethernet MAC and crypto blocks, which are neither a CPU nor an AXI component (rule: at least 1); bug 2 sits in an AXI-Stream switch, so I do not rely on it for that rule. There are five distinct classes (rule: at least 3). None is in the exclusion list. Rejected candidates and the reasons are in <code>search_log.md</code>; the five were chosen from fourteen considered.</p>
+<p>What the reproducers are. The upstream modules are hundreds of lines. Each reproducer keeps the exact fault mechanism, and the names of the signals involved, and drops everything else. For bugs 3, 4 and 5 the reproducer is a model of the control logic as I understood it from the fix diff and the issue text, not a copy. Where the fix touched more than the model captures, the section says so.</p>
+<p><strong>What I verified and what I inferred.</strong> Mechanisms were read from the fix diffs (bugs 1, 2) or from diff plus commit message and issue text (bugs 3 to 5). For bug 1 I also read the parent revision of the file and confirmed that nothing assigns the register. Statements about why a bug survived are inference from the mechanism unless a quote from the source is given; no upstream document describes how most of them escaped testing.</p>
+<h2>1. Bug 1: orphaned next-state register in the 10G MAC transmitter</h2>
+<h3>1.1 Instance</h3>
+<p><code>axis_xgmii_tx_32</code>, from alexforencich/verilog-ethernet. Fix commit <code>f400372b1c333efef806178cc94a49dec1cf378f</code>, 2024-01-15, "Add missing assign to frame_min_count_reg". https://github.com/alexforencich/verilog-ethernet/commit/f400372b1c333efef806178cc94a49dec1cf378f</p>
+<p>The module serialises an AXI-Stream frame onto a 32-bit XGMII link and, when padding is enabled, pads frames shorter than the Ethernet minimum.</p>
+<h3>1.2 Mechanism and minimal reproducer</h3>
+<p>The design uses the usual <code>_reg</code> / <code>_next</code> pattern: a combinational block computes <code>frame_min_count_next</code>, and a clocked block copies each <code>_next</code> into its <code>_reg</code>. At the parent revision (<code>b22db1d2d2</code>) <code>frame_min_count_reg</code> is declared with an initial value of 0 (line 147), <code>frame_min_count_next</code> is loaded with <code>MIN_FRAME_LENGTH-4-CTRL_WIDTH</code> (line 301) and decremented (lines 341 to 344 and 402 to 406), and the padding decision reads the register (line 364: <code>if (ENABLE_PADDING &amp;&amp; frame_min_count_reg)</code>). No statement of the form <code>frame_min_count_reg &lt;= ...</code> exists. The register therefore stays at its initial 0, the padding branch is never taken, and frames shorter than the minimum leave as runts. The fix is the single line <code>frame_min_count_reg &lt;= frame_min_count_next;</code> in the clocked block.</p>
+<pre><code class="language-systemverilog">// Reduced from verilog-ethernet axis_xgmii_tx_32 (commit f400372b1c parent).
+// MAC TX that pads short frames to MIN_LEN beats. 'min_reg' counts beats still owed.
+module dut #(parameter MIN_LEN = 4)(
+  input clk, rst, s_valid, s_last,
+  output reg done, output reg [7:0] len);
+  reg [7:0] min_reg = 0, min_next, cnt = 0;
+  reg busy = 0, pad = 0;
+  always @* begin
+    min_next = min_reg;
+    if (!busy &amp;&amp; !s_valid) min_next = MIN_LEN - 1;
+    else if (min_reg != 0)  min_next = min_reg - 1;
+  end
+  always @(posedge clk) begin
+    done &lt;= 0;
+    // BUG: no 'min_reg &lt;= min_next;' -- the register is computed but never latched
+    if (rst) begin busy &lt;= 0; pad &lt;= 0; cnt &lt;= 0; end
+    else if (pad) begin
+      cnt &lt;= cnt + 1;
+      if (min_reg == 0) begin pad &lt;= 0; busy &lt;= 0; done &lt;= 1; len &lt;= cnt + 1; cnt &lt;= 0; end
+    end else if (s_valid) begin
+      busy &lt;= 1; cnt &lt;= cnt + 1;
+      if (s_last) begin
+        if (min_reg != 0) pad &lt;= 1;
+        else begin busy &lt;= 0; done &lt;= 1; len &lt;= cnt + 1; cnt &lt;= 0; end
+      end
+    end
+  end
+endmodule
+</code></pre>
+<p>Companion testbench <code>reproducers/bug1_xgmii_min_count/tb.sv</code> sends a 1-beat frame (must come out as 4) and a 6-beat frame (must stay 6). Buggy: <code>on-wire length 1, expected 4</code>, RESULT: FAIL. Fixed: RESULT: PASS. The fixed file differs by one line.</p>
+<h3>1.3 Survival analysis</h3>
+<p>The stuck value is 0, which is a legal value, so there is no X and no simulator warning. The defect is visible only for frames shorter than the minimum, with padding enabled. Any test that sends full-size frames passes. The structure is correct on every line that exists: the combinational logic is right, the consumer is right, and what is wrong is a statement that is absent. A reviewer reading the always block sees nothing odd because there is nothing to see. This is inference; the commit message gives no account of how the omission was found.</p>
+<h3>1.4 General class and second instance</h3>
+<p><strong>Orphaned next-state register</strong>: a value is computed and consumed, but never latched. Invariant: every register that is read has a reachable assignment that can change it, that is, for each <code>X_next</code> that is computed there is an <code>X &lt;= X_next</code> on every path where <code>X_next</code> can differ from <code>X</code>.</p>
+<p>Second instance (verified at source): Ibex #300, https://github.com/lowRISC/ibex/issues/300, fix commit <code>3c01f7d9e3</code> (2019-09-11, "Controller: fix <code>nmi_mode</code> default assignment"). The one-line diff changes <code>nmi_mode_d = 1'b0;</code> to <code>nmi_mode_d = nmi_mode_q;</code>, and the commit message says the register "is continuously cleared and set again, and the core can never handle the NMI". This is the same invariant failing from the other side: next-state logic that cannot retain the value the design depends on (a wrong default instead of a missing assignment), so I read the class as "orphaned or non-retaining next-state register". Note that the root cause in the RTL is the default assignment; the exclusion list summarises this issue by its symptom (level-sensitive NMI re-detected).</p>
+<h3>1.5 Detection and cost</h3>
+<p>Lint: Verilator <code>-Wall</code> reports <code>UNUSEDSIGNAL</code> on <code>min_next</code> for the buggy file and nothing for the fixed file (<code>run_all.sh</code>, section 3). That is a real catch, but the rule is indirect: it fires because the computed value feeds nothing. It also fires on any genuinely unused signal, and the same <code>-Wall</code> run emits unrelated <code>PROCASSINIT</code> and <code>DECLFILENAME</code> warnings that someone must triage.</p>
+<p>A sharper class rule: for every signal named <code>*_next</code>, require exactly one <code>*_reg &lt;= *_next</code> in a clocked block. Cost: it depends on the naming convention, which this repo applies consistently; it is not a general rule for designs that do not follow <code>_reg</code> / <code>_next</code>.</p>
+<p>Formal: assert that the register can change, for example a cover property <code>cover property (min_reg != 0)</code> under a short-frame assumption. An unreachable cover is the signature of an orphaned register. Cost: needs an assumption about legal traffic to make the cover reachable, and it checks one register per property.</p>
+<h2>2. Bug 2: multiple drivers from a zero-width parameter</h2>
+<h3>2.1 Instance</h3>
+<p><code>axis_ram_switch</code>, verilog-ethernet. Fix commit <code>c6ecd770e7</code>, 2024-01-26, "Fix spurious multi-driven net issue in axis_ram_switch when S_ID_WIDTH = 0". https://github.com/alexforencich/verilog-ethernet/commit/c6ecd770e7</p>
+<p>The module is a switch that stores AXI-Stream frames in RAM and routes them to several outputs. One command bus (<code>int_cmd_tid</code>) carries the per-input TID fields.</p>
+<h3>2.2 Mechanism and minimal reproducer</h3>
+<p>Per-input values are packed into one vector at stride <code>S_ID_WIDTH</code>: <code>assign int_cmd_tid[m*S_ID_WIDTH +: S_ID_WIDTH_INT] = cmd_tid_reg;</code> inside a generate loop over inputs <code>m</code>. With <code>S_ID_WIDTH = 0</code> the stride is 0 and <code>S_ID_WIDTH_INT</code> is forced to 1 (a zero-width register is not legal), so every generate instance drives bit 0 of the same net. The fix wraps the assign in <code>if (ID_ENABLE &amp;&amp; S_ID_WIDTH &gt; 0)</code>.</p>
+<pre><code class="language-systemverilog">// Reduced from verilog-ethernet axis_ram_switch (parent of commit c6ecd770e7).
+// Per-slave TID regs are packed into one vector at stride S_ID_WIDTH. With S_ID_WIDTH=0
+// the stride is 0, so every generate instance drives the same bit(s).
+module dut #(parameter S_COUNT = 2, S_ID_WIDTH = 0)(
+  input  [S_COUNT-1:0] tid_in,
+  output               tid_bit0);
+  localparam S_ID_WIDTH_INT = S_ID_WIDTH &gt; 0 ? S_ID_WIDTH : 1;
+  wire [S_COUNT*S_ID_WIDTH-1:0] int_cmd_tid;
+  genvar m;
+  generate for (m = 0; m &lt; S_COUNT; m = m + 1) begin : slave
+    reg [S_ID_WIDTH_INT-1:0] cmd_tid_reg;
+    always @* cmd_tid_reg = tid_in[m];
+    // BUG: unconditional, although the field is zero bits wide when S_ID_WIDTH == 0
+    assign int_cmd_tid[m*S_ID_WIDTH +: S_ID_WIDTH_INT] = cmd_tid_reg;
+  end endgenerate
+  assign tid_bit0 = int_cmd_tid[0];
+endmodule
+</code></pre>
+<p>Testbench <code>tb.sv</code>: with <code>S_ID_WIDTH=0</code> and two inputs holding 1 and 0, the net resolves to X in iverilog (contention); the fixed version leaves the unused field undriven, which the test accepts. Buggy: FAIL. Fixed: PASS.</p>
+<p>Honesty note on severity. The commit calls the net "spurious": the field is unused when IDs are disabled, so I expect no functional failure. This is a structural defect (a multi-driven net), not a behavioural one, and the reproducer demonstrates the contention, not a wrong output.</p>
+<h3>2.3 Survival analysis</h3>
+<p>The fault exists only in one corner of the parameter space (<code>S_ID_WIDTH = 0</code>); default configurations never instantiate it. In my reproducer simulation shows an X on a signal nobody reads. The zero-stride declaration <code>[S_COUNT*0-1:0]</code> elaborates to the range <code>[-1:0]</code>, which the tools accept (Verilator flags only a style warning for it). The contention is caught only by a check for multiple drivers on the elaborated design, so that check has to run at this parameter value.</p>
+<h3>2.4 General class and second instance</h3>
+<p><strong>Multiple drivers from a degenerate parameter</strong>: elaboration with an extreme parameter value collapses an index expression so distinct drivers overlap. Invariant: after elaboration, every net bit has exactly one driver, for every legal parameter value.</p>
+<p>Second instance (verified at source): OpenTitan #2527, https://github.com/lowRISC/opentitan/issues/2527, fix commit <code>2a2dfe6d1551a33967bceb5f1242cb09ebbcb725</code> (2020-06-19, "[usbuart] Fix driver conflict"). VCS reported <code>Error-[ICSD] Illegal combination of structural drivers ... "cio_usb_dp_en_o" is driven by multiple structural drivers</code> (quoted from the issue). The diff renames the targets of <code>assign cio_usb_dp_o = cio_oe;</code> and <code>assign cio_usb_dn_o = cio_oe;</code> to <code>cio_usb_dp_en_o</code> and <code>cio_usb_dn_en_o</code>. The mechanism differs (a wrong target name rather than a collapsed index) but the invariant is the same, one driver per net. The maintainer also notes that an earlier commit (<code>5c323ef52e</code>) had tried to fix the conflict and "I made a typo which introduced another driver conflict in the same commit", which shows the class surviving one fix attempt.</p>
+<h3>2.5 Detection and cost</h3>
+<p>Lint: Verilator reports <code>MULTIDRIVEN</code> on the buggy file (one warning) and none on the fixed file. Cost: it has to be run once per parameter corner, so the lint run multiplies by the number of corner values; the fixed file still produces <code>UNDRIVEN</code> and <code>UNUSEDSIGNAL</code> warnings for the legitimately unused field, which is the false-positive price. A parameter sweep over {0, 1, max} for every width parameter is a cheap, general way to apply the check.</p>
+<h2>3. Bug 3: internal strobe outlives the FSM region that raised it (AES)</h2>
+<h3>3.1 Instance</h3>
+<p>OpenTitan AES, <code>hw/ip/aes/rtl/aes_control_fsm.sv</code>. Issue #11431, "AES starts encryption without being fully configured!" (closed 2022-05-19), https://github.com/lowRISC/opentitan/issues/11431. Fix commit <code>aa5a0d91a11b3776b98e3b71e1f7d90a690d9599</code>, 2022-03-24, "[aes] Fix clearing of data input registers" (the issue lists further related commits).</p>
+<p>The control FSM runs a cipher in automatic mode: it should start once all four data-input words have been written.</p>
+<h3>3.2 Mechanism and minimal reproducer</h3>
+<p>Quoting the commit message: "the write enable for the data input registers was set for two clock cycles when clearing the registers. This caused the data_in_qe_i signals used for status tracking to be high during the first clock cycle when back in IDLE. As a result, the AES unit would immediately start when running in automatic operation." The fix forces <code>data_in_we_o = 1'b0</code> after the first clear cycle and also clears the tracker (<code>data_in_new_d</code>) on <code>key_iv_data_in_clear_we</code>.</p>
+<p>The reproducer models one data word and a two-cycle clear. The tracker is held at 0 outside IDLE, but a strobe registered in the last clear cycle shows up in the first IDLE cycle and sets it. My model captures the first change (the two-cycle write enable); it does not model the second (the extra tracker clear), which is defence in depth in the real fix.</p>
+<pre><code class="language-systemverilog">// Reduced from OpenTitan aes_control_fsm (issue 11431; fix aa5a0d91a1).
+// Clearing the data-in registers takes two cycles (C0, C1). In automatic mode the unit starts
+// as soon as the 'new data written' tracker is set. The tracker is held at 0 outside IDLE.
+module dut(input clk, rst, clear, wr, output reg started);
+  localparam IDLE = 0, C0 = 1, C1 = 2;
+  reg [1:0] st = IDLE; reg we_q = 0, new_q = 0;
+  // BUG: write-enable for the clear is high for BOTH clear cycles
+  wire we  = (st == C0) || (st == C1);
+  wire qe  = wr | we_q;                       // write strobe as seen by status tracking
+  wire new_d = (st != IDLE) ? 1'b0 : (new_q | qe);
+  always @(posedge clk) begin
+    if (rst) begin st &lt;= IDLE; we_q &lt;= 0; new_q &lt;= 0; started &lt;= 0; end
+    else begin
+      we_q &lt;= we; new_q &lt;= new_d;
+      case (st)
+        IDLE: begin if (clear) st &lt;= C0; if (new_q) started &lt;= 1; end
+        C0:   st &lt;= C1;
+        C1:   st &lt;= IDLE;
+      endcase
+    end
+  end
+endmodule
+</code></pre>
+<p>Testbench: clear with no data written; the unit must not start (buggy: it does, FAIL). A genuine software write must still start it (both pass this half), so the fix is not just "never start".</p>
+<h3>3.3 Survival analysis</h3>
+<p>The issue was reported from a DV run of the <code>aes_clear</code> test with a fixed random seed (the <code>dvsim</code> command is in the issue), not found by review. The trigger needs automatic mode, a clear operation, and the interaction of the clear with a partially written register set, a corner a directed test is unlikely to hit; random testing with a spec-derived check ("must not start before all data is written") found it. The bug is in the relation between two signals one cycle apart, so each signal looks correct alone.</p>
+<h3>3.4 General class and second instance</h3>
+<p><strong>Control signal skewed against its FSM region</strong> (originally named "internal strobe outliving its FSM region"): a strobe, status bit or command is effective in a cycle that is off by one from the FSM region it belongs to, so a consumer in the neighbouring region misreads it. Invariant: a control indication is effective in exactly the cycles of the region it describes.</p>
+<p>Second instances. (a) A different design, from silicon: the STM32F76x/F77x Ethernet erratum ES0334 section 2.16.3, treated in Section 6: a flush command exactly one cycle after a MAC status event is lost. (b) Same IP, different instance: OpenTitan #10518, fix <code>c25d4fa1fc</code> (2022-02-03): the AES <code>idle</code> status bit was asserted while a PRNG reseed was about to start, so a following register write collided with the start and was lost; the commit also notes that <code>idle_o</code> "was one clock cycle off". In all three a control indication is effective in a cycle that is off by one from the region it describes.</p>
+<h3>3.5 Detection and cost</h3>
+<p>The SVA in <code>reproducers/bug3_aes_clear_strobe/sva.sv</code>:</p>
+<pre><code class="language-systemverilog">a_strobe_scope: assert property (@(posedge clk) disable iff (rst)
+    ($past(st) != 0 &amp;&amp; st == 0) |-&gt; !we_q);
+</code></pre>
+<p>It fires on the buggy version and is silent on the fixed one (<code>run_all.sh</code>, section 2). Cost: runtime overhead is negligible in simulation and the property is small for bounded model checking. Its limit is that it needs the strobe and the FSM region named, so it must be written per FSM; there is no automatic extraction. A broader rule, "every hardware-generated strobe is low in the cycle after its generating state exits", can be stamped out for each strobe, and false positives arise where a strobe is designed to span states.</p>
+<h2>4. Bug 4: advancing and consuming without a valid input (KMAC)</h2>
+<h3>4.1 Instance</h3>
+<p>OpenTitan KMAC, <code>hw/ip/kmac/rtl/keccak_round.sv</code>. Issue #12996, "Used entropy data when rand entropy is not ready" (closed 2022-06-06), https://github.com/lowRISC/opentitan/issues/12996. Fix commit <code>e567bb31ec996c3d5767df2dbf15a165c51215ff</code>, 2022-06-02, "[kmac] Only compute Phase2Cycle2 if fresh randomness is available".</p>
+<p>KMAC's Keccak core uses masked (domain-oriented) multipliers that need fresh randomness every round to avoid side-channel leakage.</p>
+<h3>4.2 Mechanism and minimal reproducer</h3>
+<p>State <code>StPhase2Cycle2</code> unconditionally moved to <code>StPhase2Cycle3</code> and asserted <code>keccak_rand_consumed</code>, on the assumption that randomness was always available; the commit message says the assumption came from an earlier implementation that remasked from intermediate results. The issue reports the symptom: with <code>fast_process</code> and EDN entropy, <code>rand_consumed_i</code> was high while <code>rand_valid_o</code> was low, caught by an assertion in <code>kmac_entropy</code>. The fix gates the transition on <code>rand_valid_i</code> and otherwise holds the state. The RTL comment in the fix says what goes wrong: "stale entropy is paired with fresh data or vice versa. This could lead to undesired SCA leakage."</p>
+<pre><code class="language-systemverilog">// Reduced from OpenTitan keccak_round (issue 12996; fix e567bb31ec).
+// StPhase2Cycle2 must pair the second lane halves with FRESH randomness (DOM masking).
+module dut(input clk, rst, go, rand_valid_i, output reg consumed, output reg [1:0] st);
+  localparam IDLE = 0, C1 = 1, C2 = 2, C3 = 3;
+  reg [1:0] st_d;
+  always @* begin
+    st_d = st; consumed = 0;
+    case (st)
+      IDLE: if (go) st_d = C1;
+      C1:   st_d = C2;
+      C2: begin  // BUG: advances and consumes randomness without checking rand_valid_i
+        consumed = 1; st_d = C3;
+      end
+      C3:   st_d = IDLE;
+    endcase
+  end
+  always @(posedge clk) st &lt;= rst ? IDLE : st_d;
+endmodule
+</code></pre>
+<p>Testbench: entropy is late; checks that <code>consumed</code> is never high while <code>rand_valid_i</code> is low. Buggy: <code>consumed=1 while rand_valid=0</code>, FAIL. Fixed: PASS.</p>
+<h3>4.3 Survival analysis</h3>
+<p>My inference is that the digest is unaffected, because masking is designed to cancel whatever mask value is used, so a known-answer test would pass; I did not verify this against the OpenTitan testbench. The fault is a security property (masks reused or misaligned), not a functional one. It was seen only because a design assertion on the entropy interface existed and a regression hit a configuration where entropy was late. A tool that checks only outputs is structurally unable to see it.</p>
+<h3>4.4 General class and second instance</h3>
+<p><strong>Advance or consume without a complete handshake</strong>: a state machine takes a step that depends on an input and acknowledges it, without qualifying the step with the full handshake (valid, and ready where the receiver drives one). Invariant: no state advance or consume on a partial handshake; for the KMAC round, <code>consume implies valid</code>.</p>
+<p>Second instance (inferred from the diff): verilog-ethernet <code>axis_gmii_tx</code>, commit <code>b784f23c71495280a7588416a5014e2e6a6edb74</code> (2024-01-29, "Fix wait end state in GMII TX", empty message body). The diff changes <code>s_axis_tready_next = 1'b0;</code> to <code>!s_axis_tready_reg;</code> in <code>STATE_WAIT_END</code>. In the parent revision that state leaves on <code>s_axis_tvalid &amp;&amp; s_axis_tlast</code> without looking at <code>s_axis_tready_reg</code>, so when <code>tready_reg</code> is 0 the last beat has not transferred but the FSM treats the frame as ended; <code>STATE_PAYLOAD</code> in the same file already used the <code>!s_axis_tready_reg</code> idiom at <code>tlast</code>. That reading is mine, from the diff and the sibling idiom: the commit has no explanation and I did not simulate the upstream module.</p>
+<h3>4.5 Detection and cost</h3>
+<pre><code class="language-systemverilog">a_consume_needs_valid: assert property (@(posedge clk) disable iff (rst)
+    consumed |-&gt; rand_valid_i);
+</code></pre>
+<p>Fires on buggy, silent on fixed (<code>run_all.sh</code>). Cost: negligible simulation and formal cost; it must be instantiated for each consume/valid pair, though that can be generated from an interface (any <code>*_consumed</code> or <code>*_ready</code> paired with its <code>*_valid</code>). The main requirement is that the interface expose a valid; a design that consumes an unqualified input has nothing to check against. False positives are rare because the implication is the protocol definition.</p>
+<h2>5. Bug 5: unguarded FSM escape cancels hash padding (HMAC)</h2>
+<h3>5.1 Instance</h3>
+<p>OpenTitan <code>prim_sha2_pad</code> (used by HMAC), <code>hw/ip/prim/rtl/prim_sha2_pad.sv</code>. Issue #23936, "Don't allow skipping the padding after stopping a hash operation" (closed 2024-12-20), https://github.com/lowRISC/opentitan/issues/23936. Fix commit <code>78c26fbfc34bc6e0c8dcadaf5f12e034650558a6</code>, 2024-12-10, "Do not skip padding after a hash stop command".</p>
+<p>The module appends the SHA-2 padding (0x80, zeros, 64- or 128-bit length) after the last message block.</p>
+<h3>5.2 Mechanism and minimal reproducer</h3>
+<p>After the <code>case</code> that sequences the padding states (<code>StPad80</code>, <code>StPad00</code>, <code>StLenHi</code>, <code>StLenLo</code>), the next-state logic ended with <code>if (!sha_en_i) st_d = StIdle; else if (hash_go) st_d = StFifoReceive;</code>. The trailing <code>else if</code> overrides the case for every state, including the padding states. The issue explains it: after a stop, software can start a new hash and "cause the hardware to abort the padding and restart the hashing". The fix is the one-line removal of that <code>else if</code>.</p>
+<pre><code class="language-systemverilog">// Reduced from OpenTitan prim_sha2_pad (issue 23936; fix 78c26fbfc3).
+// After 'stop' the FSM must append padding (P80,P00,LHI,LLO) before the digest. 'go' restarts hashing.
+module dut(input clk, rst, en, go, stop, output reg [2:0] st);
+  localparam IDLE = 0, RECV = 1, P80 = 2, P00 = 3, LHI = 4, LLO = 5;
+  reg [2:0] st_d;
+  always @* begin
+    st_d = st;
+    case (st)
+      IDLE: if (go)   st_d = RECV;
+      RECV: if (stop) st_d = P80;
+      P80:  st_d = P00;
+      P00:  st_d = LHI;
+      LHI:  st_d = LLO;
+      LLO:  st_d = IDLE;
+      default: st_d = IDLE;
+    endcase
+    if (!en) st_d = IDLE;
+    else if (go) st_d = RECV;   // BUG: unguarded escape, also fires in the padding states
+  end
+  always @(posedge clk) st &lt;= rst ? IDLE : st_d;
+endmodule
+</code></pre>
+<p>Testbench: start, stop, then pulse <code>go</code> during padding; the FSM must still reach the last length state. Buggy: never reaches it, FAIL. Fixed: PASS.</p>
+<h3>5.3 Survival analysis</h3>
+<p>It was found by coverage closure, not by a failing test: four FSM transitions were uncovered, and inspecting why showed that they were reachable only by the override. The maintainers write that they "concluded that this is NOT a terrible bug for Earlgrey-PROD", because software is expected to wait for the done interrupt. So it survived because the triggering input (a start immediately after a stop) is outside the documented software protocol; directed tests follow that protocol. It is a contract the hardware did not enforce, instead of one the software violated by accident.</p>
+<h3>5.4 General class and second instance</h3>
+<p><strong>Unguarded FSM escape</strong>: a transition that applies in every state (or in states it should not apply to) because it sits after, and overrides, the per-state logic. Invariant: a multi-state sequence has no exits other than its successor and the declared global resets.</p>
+<p>Second instance (verified at source): OpenTitan <code>tlul_lc_gate</code>, issue #13363 (closed 2022-06-23), https://github.com/lowRISC/opentitan/issues/13363, fix <code>23ed65d7cc8cdf7b48bff47271a69b6527158bc9</code> ("[tlul] Fix state transition"). In <code>StError</code> the FSM went straight to <code>StActive</code> when the enable returned; the commit message says it "should transition to OutstandingError state to handle any transactions that were already received", and the issue shows an error response that was never sent. A transition bypassing a mandatory draining state, the same invariant as the HMAC padding sequence.</p>
+<h3>5.5 Detection and cost</h3>
+<pre><code class="language-systemverilog">a_pad_seq: assert property (@(posedge clk) disable iff (rst)
+    (st &gt;= 2 &amp;&amp; st &lt;= 4) |=&gt; st == $past(st) + 1);
+</code></pre>
+<p>Fires on the buggy version only. Coverage did the work here, which is itself a lesson: the uncovered-transition report was the detector, and its cost is the human triage of every uncovered transition. As an assertion the cost is small, but the property encodes the intended sequence, so it needs a specification of the sequence and does not generalise by itself. A structural lint rule that is cheaper and general: flag any assignment to the next-state variable that follows the <code>case</code> statement and is not guarded by the <code>case</code> itself (priority overrides).</p>
+<h2>6. Supplementary case: a silicon erratum (STM32F76x/F77x Ethernet MAC)</h2>
+<p>This is a sixth case, outside the required five, added to bring in a silicon-errata source. It is weaker on the "identifiable RTL mechanism" rule, and I say why below.</p>
+<h3>6.1 Instance</h3>
+<p>ST errata sheet ES0334 Rev 6 (July 2019), STM32F76xxx and STM32F77xxx device limitations, section 2.16.3, "MAC stuck in the Idle state on receiving the TxFIFO flush command exactly 1 clock cycle after a transmission completes". Read from a mirror of the sheet, https://kolegite.com/EE_library/datasheets_and_manuals/MCU/ST/STM32F767/Errata_sheet.pdf (accessed 2026-11-11); I could not fetch ST's own host from this machine. The sheet lists the erratum as applying to both silicon revisions in its summary table.</p>
+<h3>6.2 Mechanism and reproducer</h3>
+<p>The erratum states: a TxFIFO flush stops frame transfer and the TxFIFO read controller goes to Idle (<code>TFRS=00</code> in <code>ETH_MACDBGR</code>) and then resumes normal operation; but "if the TxFIFO read controller receives the TxFIFO flush command exactly one clock cycle after receiving the status from the MAC, the controller remains stuck in the Idle state and stops transmitting frames from the TxFIFO", recoverable only by reset. Workaround: do not use flush, or wait for the TxFIFO to be empty first.</p>
+<p>The sheet gives the symptom and the one-cycle trigger window but not the RTL, which is not public. The reproducer is therefore a behavioural model of the documented behaviour, not a reconstruction of ST's logic: re-arming after a flush is suppressed when the flush coincides with the delayed status. The testbench sweeps the flush offset after the status from 0 to 3 cycles and checks the controller can send again; only offset 1 fails on the buggy model, as the erratum describes.</p>
+<pre><code class="language-systemverilog">// Behavioural model of STM32F76x/F77x erratum ES0334 2.16.3 (Ethernet MAC TxFIFO read controller).
+// The cause inside ST's IP is not public; this model reproduces the DOCUMENTED behaviour only:
+// a flush exactly one cycle after the MAC status leaves the controller stuck in Idle (TFRS=00).
+module dut(input clk, rst, flush, status, start, output reg [1:0] tfrs, output reg armed);
+  reg status_d;
+  always @(posedge clk) begin
+    status_d &lt;= status;
+    if (rst) begin tfrs &lt;= 0; armed &lt;= 1; status_d &lt;= 0; end
+    else if (flush) begin
+      tfrs  &lt;= 0;                  // flush drops the frame in flight and returns to Idle
+      armed &lt;= !status_d;          // BUG: re-arm is lost if the flush lands 1 cycle after status
+    end
+    else if (armed &amp;&amp; start &amp;&amp; tfrs == 0) tfrs &lt;= 1;   // normal operation resumes: next frame starts
+    else if (status) tfrs &lt;= 0;                        // MAC status ends the frame
+  end
+endmodule
+</code></pre>
+<h3>6.3 Survival, class and detection</h3>
+<p>It survived because the trigger is a single-cycle coincidence between a software command and an internal event, and a vendor can ship with the workaround documented (do not flush). It belongs to the class of Section 3 (control signal skewed against its FSM region): a command effective in the wrong cycle relative to a status event. The class check <code>flush |=&gt; armed</code> (in <code>sva.sv</code>) fires on the buggy model and not on the fixed one. Its cost is the same as for bug 3: it must be written per command and state. Because the model is a guess at the mechanism, the check shows that the class property is expressible and catches a model of the documented behaviour; it does not prove anything about ST's silicon.</p>
+<h2>7. Synthesis: what Anvil prevents and what it does not</h2>
+<h3>7.1 Classes and what catches them</h3>
+<table>
+<thead>
+<tr>
+<th>Class</th>
+<th>Found by in practice</th>
+<th>Caught by</th>
+<th>Resists</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 Orphaned register</td>
+<td>Not documented</td>
+<td>Lint on unused <code>_next</code>, naming-convention rule, unreachable cover</td>
+<td>Designs without a naming convention; passes every functional test that avoids the corner</td>
+</tr>
+<tr>
+<td>2 Multiple drivers, degenerate parameter</td>
+<td>Multi-driven-net report at one parameter (commit message)</td>
+<td>Verilator <code>MULTIDRIVEN</code> at corner values</td>
+<td>Simulation (X on an unread net)</td>
+</tr>
+<tr>
+<td>3 Strobe outliving its region</td>
+<td>Constrained-random DV with a spec check</td>
+<td>SVA on strobe scope</td>
+<td>Directed tests; each signal looks right alone</td>
+</tr>
+<tr>
+<td>4 Advance without valid</td>
+<td>Interface assertion in regression</td>
+<td>consume implies valid (SVA)</td>
+<td>Output-only checks (known-answer tests pass)</td>
+</tr>
+<tr>
+<td>5 Unguarded FSM escape</td>
+<td>Coverage closure</td>
+<td>Sequence SVA, override lint rule</td>
+<td>Spec-following directed tests</td>
+</tr>
+</tbody>
+</table>
+<h3>7.2 What Anvil's type system does to each class</h3>
+<p>This section reasons from Anvil's semantics as given in the project brief (affine channel endpoints, rendezvous handshakes with backpressure, static checking of event timing, and no shared-memory concurrency). I have not run the Anvil compiler for this part, so the verdicts are about the language model, and each should be confirmed by writing the corresponding Anvil process.</p>
+<p><strong>Eliminated by construction.</strong></p>
+<ul>
+<li><strong>Class 2, multiple drivers.</strong> Channel endpoints are affine and point-to-point, and there is no continuous <code>assign</code> over a shared vector, so two sources cannot drive one destination. The degenerate-parameter way to get there (two generate instances writing overlapping slices) has no counterpart.</li>
+<li><strong>Class 4, advance without valid.</strong> A <code>recv</code> completes only when the sender's message is valid, and the consumption is the handshake itself. In Anvil the randomness would arrive on a channel, and a state that proceeds without it would not type-check or would simply block. The condition is conditional on the data crossing a channel; an entropy value read from a plain register or an input that is not a channel has no handshake, so the guarantee does not cover it.</li>
+</ul>
+<p><strong>Reduced but not eliminated.</strong></p>
+<ul>
+<li><strong>Class 3, strobe outliving its region.</strong> There is no free-standing strobe wire derived from state; writes are <code>set</code> operations and messages, and the tracker would be explicit state. This removes the specific mechanism (a registered strobe seen in the next state through an implicit wire). It does not stop a designer from performing the clear twice or from forgetting to reset the tracker, which are sequencing errors in explicit state. I would expect the bug to be harder to write, not impossible. The STM32 erratum (Section 6) is the same class and gets the same verdict: a command and a status message that both arrive on channels are ordered by the handshake, but a hardware FSM that mishandles a command in the cycle after a status event is a logic error in explicit state that the types do not see.</li>
+<li><strong>Class 5, unguarded FSM escape.</strong> Anvil has no separate next-state <code>case</code> with an override at the end; control flow is structured sequencing, so the particular pattern (a trailing priority <code>else if</code>) does not exist. A process that accepts a <code>go</code> message in the middle of the padding sequence is still well typed, because whether padding may be cancelled is a protocol decision, and the type system does not know the decision. Static timing checks guarantee that the schedule is consistent, not that it is the intended one.</li>
+</ul>
+<p><strong>Outside its reach.</strong></p>
+<ul>
+<li><strong>Class 1, orphaned register.</strong> A register that is declared, read, and never set is a functional omission. Nothing in affine channel typing requires that a register be updated. It could plausibly be caught by a dead-register warning in the compiler, but that is a lint, not a type error, and I have not checked whether Anvil implements one.</li>
+<li>The <strong>physical consequences</strong> of class 4. The side-channel property (fresh masks per round) is physical. Anvil makes the consume-only-with-valid rule structural; it does not know whether valid randomness is actually fresh, which is a property of the entropy source.</li>
+</ul>
+<h3>7.3 Reading across the five</h3>
+<p>Anvil's strengths are on structural, communication-shaped faults (classes 2 and 4, and part of 3 and 5): the ones where hardware silently does something the connections do not authorise. Its weaknesses are on faults that are functional or intentional: a missing update (class 1), a sequencing mistake in explicit state (class 3), and a permissive protocol (class 5). Those are specification faults, and the answer is the same as for SystemVerilog: an assertion or a property that states the intent. Counting honestly: two of five eliminated for the instances studied, two reduced, one untouched, with the caveat that two of the five (3 and 5) depend on how a designer would have written the Anvil version.</p>
+<p>The practical recommendation that follows from the five is to pair Anvil with the checks that remain useful: an unreachable-cover check for registers, and a protocol-level assertion for each multi-step sequence, because those catch what the type system cannot.</p>
+<h2>8. Limitations</h2>
+<ul>
+<li>The reproducers for bugs 3, 4 and 5 (and the supplementary erratum) are models of the fault mechanism from the fix diff, commit message and issue text. I did not run the upstream OpenTitan testbenches or reproduce the failures on the original RTL.</li>
+<li>Second instances were checked against their sources (issue text and fix diffs) with two caveats: the class 4 instance (<code>axis_gmii_tx</code>) is my reading of a one-line diff with no commit message, and the class 3 instance within OpenTitan is the same IP (AES) as the main bug, which is why the STM32 erratum is also cited. The exclusion-list entries I first proposed (VHDL 16550 UART, OpenCores uart16550, Sutherland and Mills) could not be located in public repositories from this machine, so I dropped them rather than cite them unverified. Ibex #300 turned out to have a different RTL root cause from the one the exclusion list implies (a wrong default assignment), so I moved it to class 1.</li>
+<li>The supplementary erratum model reproduces the documented behaviour only; the mechanism inside ST's IP is not public, and I read the sheet from a third-party mirror.</li>
+<li>Survival analysis is inference from the mechanism, except where a quotation is given.</li>
+<li>Bug 2 is a structural defect that the maintainer calls spurious; I did not find a functional failure caused by it.</li>
+<li>The Anvil analysis was done on paper, from the language description; it was not checked against the compiler.</li>
+</ul>
+<h2>Appendix: running everything</h2>
+<p><code>bug_study/run_all.sh</code> runs the five reproducers with iverilog (buggy must fail, fixed must pass), the class-level SVA checks for bugs 3 to 5 with Verilator 5 <code>--assert</code>, and the lint checks for bugs 1 and 2. On this machine every check behaved as expected (<code>ALL CHECKS AS EXPECTED</code>). Sources are in <code>sources.md</code>; rejected candidates are in <code>search_log.md</code>.</p>
