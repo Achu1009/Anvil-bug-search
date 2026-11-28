@@ -67,7 +67,3 @@ The reasoning for each verdict, and what Anvil cannot reach, is in section 7 of 
 - The class 4 second instance (verilog-ethernet `axis_gmii_tx`, `b784f23c71`) is inferred from the diff.
 
 See section 8 of the report and `search_log.md` for the full list, including rejected candidates.
-
-## Context
-
-Part 2 of an evaluation of Anvil, carried out for Prof. Umang Mathur, KISP Lab, NUS.
